@@ -1,15 +1,20 @@
-"""Brasileirão Bayesian prediction model.
+"""Brasileirão Bayesian prediction model with a chained prior.
 
-Fetches the season schedule from the Globo Esporte JSON API, fits a Bayesian
-Poisson model (PyMC + NumPyro on CPU), simulates the rest of the season with
-Monte Carlo and writes an interactive HTML page plus CSV files.
+Team strengths do not start from zero: they start from a prior built from the
+previous seasons (football-data.co.uk results, 2021-2026), where each season's
+posterior becomes the next season's prior, shrunk towards the league average.
+During the season the model is refit on the matches already played (Globo
+Esporte JSON API) and the rest of the season is simulated with Monte Carlo.
 
 Outputs:
     site/index.html                 -> published on GitHub Pages
     site/probabilities.csv          -> latest table (downloadable from the page)
     data/history/<dated>.csv        -> one snapshot per run, committed to the repo
+    data/prior_<season>.json        -> chained prior, built once and committed
 """
 
+import io
+import json
 import os
 import time
 from datetime import datetime
@@ -22,18 +27,45 @@ import pymc as pm
 import pytensor.tensor as pt
 import requests
 
-SEASON = 2026
+SEASON = 2027
+HISTORY = [2021, 2022, 2023, 2024, 2025, 2026]
 N_ROUNDS = 38  # Brasileirão Série A: 20 clubs, 38 rounds, 380 matches
 REQUEST_DELAY_SECONDS = 1.0
 COMPETITION_UUID = "d1a37fa4-e948-43a6-ba53-ab24ab3a45b1"
+HISTORY_URL = "https://www.football-data.co.uk/new/BRA.csv"
 N_SIMS = 10_000
 DRAWS = 2000
 TUNE = 1000
 CHAINS = 4
 SEED = 42
 
+# Chained prior settings (chosen in the 2025/2026 backtest)
+SHRINK = 0.5
+RETURNING_SD = 0.25
+PROMOTED_SD = 0.35
+FIRST_SEASON_SD = 1.0
+
+# 2027 Série A clubs (CBF table), Globo Esporte "nome_popular" names
+TEAMS = [
+    "Athletico-PR", "Atlético-MG", "Bahia", "Corinthians", "Coritiba", "Cruzeiro",
+    "Flamengo", "Fluminense", "Fortaleza", "Grêmio", "Juventude", "Mirassol",
+    "Novorizontino", "Palmeiras", "Bragantino", "Santos", "São Paulo", "Vasco",
+    "Vila Nova", "Vitória",
+]
+
+# football-data.co.uk name -> Globo Esporte name (only names that differ)
+FD_TO_GE = {
+    "Atletico-MG": "Atlético-MG", "Botafogo RJ": "Botafogo", "Ceara": "Ceará",
+    "Chapecoense-SC": "Chapecoense", "Flamengo RJ": "Flamengo", "Gremio": "Grêmio",
+    "Sao Paulo": "São Paulo", "Sport Recife": "Sport", "Vitoria": "Vitória",
+    "Atletico GO": "Atlético-GO", "America MG": "América-MG", "Cuiaba": "Cuiabá",
+    "Goias": "Goiás", "Avai": "Avaí", "Criciuma": "Criciúma",
+}
+
 SITE_DIR = "site"
-HISTORY_DIR = os.path.join("data", "history")
+DATA_DIR = "data"
+HISTORY_DIR = os.path.join(DATA_DIR, "history")
+PRIOR_PATH = os.path.join(DATA_DIR, f"prior_{SEASON}.json")
 LOCAL_TZ = ZoneInfo("America/Sao_Paulo")
 
 SCHEDULE_COLUMNS = ["season", "round", "date", "home_team", "away_team",
@@ -53,7 +85,7 @@ CATEGORIES = [
 # Data collection
 # --------------------------------------------------------------------------
 def fetch_round(round_number, season=SEASON):
-    """Fetch a single round. Rounds not yet published return 404 -> empty frame."""
+    """Fetch a single round. Any non-200 answer (not published yet) -> empty frame."""
     url = (
         "https://api.globoesporte.globo.com/tabela/"
         f"{COMPETITION_UUID}/fase/fase-unica-campeonato-brasileiro-{season}/"
@@ -61,10 +93,8 @@ def fetch_round(round_number, season=SEASON):
     )
     time.sleep(REQUEST_DELAY_SECONDS)
     response = requests.get(url, timeout=15, headers={"User-Agent": "Mozilla/5.0"})
-
-    if response.status_code == 404:
+    if response.status_code != 200:
         return pd.DataFrame(columns=SCHEDULE_COLUMNS)
-    response.raise_for_status()
 
     rows = []
     for match in response.json():
@@ -81,19 +111,50 @@ def fetch_round(round_number, season=SEASON):
     return pd.DataFrame(rows, columns=SCHEDULE_COLUMNS)
 
 
+def all_pairings(teams, season=SEASON):
+    """Every home/away pairing (380 matches): used before the fixture is published."""
+    return pd.DataFrame(
+        [{"season": season, "round": np.nan, "date": pd.NaT, "home_team": h,
+          "away_team": a, "home_score": np.nan, "away_score": np.nan}
+         for h in teams for a in teams if h != a],
+        columns=SCHEDULE_COLUMNS,
+    )
+
+
 def fetch_full_schedule(season=SEASON, n_rounds=N_ROUNDS):
-    """Fetch every round of the season and return one combined DataFrame."""
+    """Fetch every round; fall back to all pairings when nothing is published."""
     rounds = [fetch_round(r, season) for r in range(1, n_rounds + 1)]
     rounds = [r for r in rounds if not r.empty]
-    assert rounds, "No matches were retrieved from the API."
+    schedule = pd.concat(rounds, ignore_index=True) if rounds else all_pairings(TEAMS, season)
+    if not rounds:
+        print("No fixture published yet: using all 380 home/away pairings.")
 
-    schedule = pd.concat(rounds, ignore_index=True)
     schedule["date"] = pd.to_datetime(schedule["date"], errors="coerce")
     schedule["home_score"] = pd.to_numeric(schedule["home_score"]).astype("Int64")
     schedule["away_score"] = pd.to_numeric(schedule["away_score"]).astype("Int64")
-    return schedule.drop_duplicates(
-        subset=["round", "home_team", "away_team"], keep="first"
-    ).reset_index(drop=True)
+    schedule = schedule.drop_duplicates(subset=["home_team", "away_team"], keep="first")
+
+    unknown = sorted(set(schedule[["home_team", "away_team"]].values.ravel()) - set(TEAMS))
+    assert not unknown, f"Team names not in TEAMS (fix TEAMS or FD_TO_GE): {unknown}"
+    return schedule.reset_index(drop=True)
+
+
+def load_history():
+    """Historical seasons from football-data.co.uk, with Globo Esporte team names."""
+    response = requests.get(HISTORY_URL, timeout=30, headers={"User-Agent": "Mozilla/5.0"})
+    response.raise_for_status()
+    raw = pd.read_csv(io.StringIO(response.content.decode("utf-8-sig")))
+    raw = raw.dropna(subset=["HG", "AG"]).copy()
+    raw["season"] = raw["Season"].astype(str).str[:4].astype(int)
+    raw["home_team"] = raw["Home"].replace(FD_TO_GE)
+    raw["away_team"] = raw["Away"].replace(FD_TO_GE)
+    raw["home_score"] = raw["HG"].astype(int)
+    raw["away_score"] = raw["AG"].astype(int)
+
+    history = {s: raw[raw["season"] == s].reset_index(drop=True) for s in HISTORY}
+    for s, df in history.items():
+        assert len(df) == 380, f"Season {s} has {len(df)} matches, expected 380."
+    return history
 
 
 # --------------------------------------------------------------------------
@@ -130,22 +191,59 @@ def build_standings(matches, teams):
 # --------------------------------------------------------------------------
 # Model
 # --------------------------------------------------------------------------
-def fit_model(played, team_to_idx, n_teams):
-    """Bayesian Poisson model: attack/defense per team + home advantage."""
-    home_idx = played["home_team"].map(team_to_idx).to_numpy()
-    away_idx = played["away_team"].map(team_to_idx).to_numpy()
+def flat_prior(teams, sd):
+    n = len(teams)
+    return {
+        "teams": list(teams),
+        "source": ["flat"] * n,
+        "att_mu": np.zeros(n), "att_sd": np.full(n, sd),
+        "def_mu": np.zeros(n), "def_sd": np.full(n, sd),
+        "home_mu": 0.0, "home_sd": 1.0,
+        "int_mu": 0.0, "int_sd": 2.0,
+    }
+
+
+def draws_from_prior(prior, n_draws):
+    """Used when no match has been played yet."""
+    rng = np.random.default_rng(SEED)
+    n = len(prior["teams"])
+    att = rng.normal(prior["att_mu"], prior["att_sd"], size=(n_draws, n))
+    dfn = rng.normal(prior["def_mu"], prior["def_sd"], size=(n_draws, n))
+    return {
+        "att": att - att.mean(axis=1, keepdims=True),
+        "def": dfn - dfn.mean(axis=1, keepdims=True),
+        "home": rng.normal(prior["home_mu"], prior["home_sd"], size=n_draws),
+        "intercept": rng.normal(prior["int_mu"], prior["int_sd"], size=n_draws),
+    }
+
+
+def fit_model(matches, prior):
+    """Bayesian Poisson model (attack/defense per team + home advantage) with the given prior.
+
+    Returns posterior draws with centered strengths.
+    """
+    if len(matches) == 0:
+        return draws_from_prior(prior, DRAWS * CHAINS)
+
+    team_to_idx = {t: i for i, t in enumerate(prior["teams"])}
+    home_idx = matches["home_team"].map(team_to_idx).to_numpy()
+    away_idx = matches["away_team"].map(team_to_idx).to_numpy()
+    n = len(prior["teams"])
 
     with pm.Model():
-        atts = pm.ZeroSumNormal("atts", sigma=2, shape=n_teams)
-        defs = pm.ZeroSumNormal("defs", sigma=2, shape=n_teams)
-        home_adv = pm.Normal("home_adv", mu=0, sigma=1)
-        intercept = pm.Normal("intercept", mu=0, sigma=2)
+        att_offset = pm.ZeroSumNormal("att_offset", sigma=1.0, shape=n)
+        def_offset = pm.ZeroSumNormal("def_offset", sigma=1.0, shape=n)
+        atts_raw = prior["att_mu"] + prior["att_sd"] * att_offset
+        defs_raw = prior["def_mu"] + prior["def_sd"] * def_offset
+        atts = pm.Deterministic("atts", atts_raw - atts_raw.mean())
+        defs = pm.Deterministic("defs", defs_raw - defs_raw.mean())
+        home_adv = pm.Normal("home_adv", mu=prior["home_mu"], sigma=prior["home_sd"])
+        intercept = pm.Normal("intercept", mu=prior["int_mu"], sigma=prior["int_sd"])
 
         home_theta = pt.exp(intercept + home_adv + atts[home_idx] - defs[away_idx])
         away_theta = pt.exp(intercept + atts[away_idx] - defs[home_idx])
-
-        pm.Poisson("home_goals", mu=home_theta, observed=played["home_score"].to_numpy())
-        pm.Poisson("away_goals", mu=away_theta, observed=played["away_score"].to_numpy())
+        pm.Poisson("home_goals", mu=home_theta, observed=matches["home_score"].to_numpy())
+        pm.Poisson("away_goals", mu=away_theta, observed=matches["away_score"].to_numpy())
 
         idata = pm.sample(
             draws=DRAWS,
@@ -158,18 +256,130 @@ def fit_model(played, team_to_idx, n_teams):
 
     post = idata.posterior
     return {
-        "intercept": float(post["intercept"].mean()),
-        "home_adv": float(post["home_adv"].mean()),
-        "atts": post["atts"].mean(dim=["chain", "draw"]).values,
-        "defs": post["defs"].mean(dim=["chain", "draw"]).values,
+        "att": post["atts"].values.reshape(-1, n),
+        "def": post["defs"].values.reshape(-1, n),
+        "home": post["home_adv"].values.reshape(-1),
+        "intercept": post["intercept"].values.reshape(-1),
     }
+
+
+# --------------------------------------------------------------------------
+# Chained prior
+# --------------------------------------------------------------------------
+def season_teams(df):
+    return sorted(pd.unique(df[["home_team", "away_team"]].values.ravel()))
+
+
+def season_strengths(draws, teams):
+    """Posterior mean attack/defense of each team at the end of a season."""
+    return {t: (float(draws["att"][:, i].mean()), float(draws["def"][:, i].mean()))
+            for i, t in enumerate(teams)}
+
+
+def newcomer_base(strengths, last_season, new_teams):
+    """Average strength of teams with a single Série A season in the period that went down.
+    Falls back to the teams relegated last season."""
+    appearances = {}
+    for s in sorted(strengths):
+        for t in strengths[s]:
+            appearances.setdefault(t, []).append(s)
+    one_and_done = [strengths[ss[0]][t] for t, ss in appearances.items()
+                    if len(ss) == 1 and t not in new_teams]
+    if not one_and_done:
+        one_and_done = [v for t, v in strengths[last_season].items() if t not in new_teams]
+    return np.mean(one_and_done, axis=0), len(one_and_done)
+
+
+def carry_over_prior(strengths, last_season, last_draws, new_teams, shrink):
+    """Prior for the season after `last_season`.
+
+    - Stayed:    shrink * strength at the end of last season.
+    - New team:  shrink * average of one-and-done teams (newcomer value).
+    - Returning: weight * old strength + (1 - weight) * newcomer value,
+                 weight = shrink ** (seasons since its last Série A season).
+    """
+    newcomer_mean, n_ref = newcomer_base(strengths, last_season, new_teams)
+    newcomer = shrink * newcomer_mean
+    next_season = last_season + 1
+
+    att_mu, def_mu, sd, source = [], [], [], []
+    for t in new_teams:
+        if t in strengths[last_season]:
+            base = shrink * np.array(strengths[last_season][t])
+            label, team_sd = "stayed", RETURNING_SD
+        else:
+            seasons_played = [s for s in sorted(strengths) if t in strengths[s]]
+            team_sd = PROMOTED_SD
+            if seasons_played:
+                last = seasons_played[-1]
+                weight = shrink ** (next_season - last)
+                base = weight * np.array(strengths[last][t]) + (1 - weight) * newcomer
+                label = f"returning (last in {last}, weight {weight:.2f})"
+            else:
+                base = newcomer
+                label = f"new (mean of {n_ref} one-and-done teams)"
+        att_mu.append(base[0])
+        def_mu.append(base[1])
+        sd.append(team_sd)
+        source.append(label)
+
+    att_mu, def_mu, sd = np.array(att_mu), np.array(def_mu), np.array(sd)
+    return {
+        "teams": list(new_teams),
+        "source": source,
+        "att_mu": att_mu - att_mu.mean(), "att_sd": sd,
+        "def_mu": def_mu - def_mu.mean(), "def_sd": sd.copy(),
+        "home_mu": float(last_draws["home"].mean()), "home_sd": 0.1,
+        "int_mu": float(last_draws["intercept"].mean()), "int_sd": 0.2,
+    }
+
+
+def build_prior(history, next_teams, shrink=SHRINK):
+    """Fit every historical season in order and return the prior for the next one."""
+    seasons = sorted(history)
+    prior = flat_prior(season_teams(history[seasons[0]]), FIRST_SEASON_SD)
+    team_lists = [season_teams(history[s]) for s in seasons[1:]] + [list(next_teams)]
+    strengths = {}
+    for s, nxt_teams in zip(seasons, team_lists):
+        print(f"Fitting {s} ({len(history[s])} matches) for the chained prior...")
+        draws = fit_model(history[s], prior)
+        strengths[s] = season_strengths(draws, prior["teams"])
+        prior = carry_over_prior(strengths, s, draws, nxt_teams, shrink)
+    return prior
+
+
+def save_prior(prior, path):
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({k: (v.tolist() if isinstance(v, np.ndarray) else v) for k, v in prior.items()},
+                  f, indent=1, ensure_ascii=False)
+
+
+def load_prior(path):
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+    return {k: (np.array(v) if k in ("att_mu", "att_sd", "def_mu", "def_sd") else v)
+            for k, v in data.items()}
+
+
+def get_prior():
+    """Load the committed prior, or build it from the historical seasons on first run."""
+    if not os.path.exists(PRIOR_PATH):
+        os.makedirs(DATA_DIR, exist_ok=True)
+        save_prior(build_prior(load_history(), TEAMS), PRIOR_PATH)
+    prior = load_prior(PRIOR_PATH)
+    assert prior["teams"] == TEAMS, f"{PRIOR_PATH} has a different team list: delete it to rebuild."
+    return prior
 
 
 # --------------------------------------------------------------------------
 # Monte Carlo simulation
 # --------------------------------------------------------------------------
-def simulate_season(schedule, params, team_to_idx, n_teams, n_sims=N_SIMS):
-    """Simulate unplayed matches, keep real results, return position probabilities."""
+def simulate_season(schedule, draws, team_to_idx, n_teams, n_sims=N_SIMS):
+    """Simulate unplayed matches, keep real results, return position probabilities.
+
+    Each simulated season uses one posterior draw, so the uncertainty about team
+    strength (large before the season starts) is carried into the probabilities.
+    """
     rng = np.random.default_rng(SEED)
     home_idx = schedule["home_team"].map(team_to_idx).to_numpy()
     away_idx = schedule["away_team"].map(team_to_idx).to_numpy()
@@ -178,13 +388,16 @@ def simulate_season(schedule, params, team_to_idx, n_teams, n_sims=N_SIMS):
     actual_home = schedule["home_score"].fillna(-1).to_numpy(dtype="int64")
     actual_away = schedule["away_score"].fillna(-1).to_numpy(dtype="int64")
 
-    lam_home = np.exp(params["intercept"] + params["home_adv"]
-                      + params["atts"][home_idx] - params["defs"][away_idx])
-    lam_away = np.exp(params["intercept"]
-                      + params["atts"][away_idx] - params["defs"][home_idx])
+    pick = rng.integers(0, len(draws["home"]), size=n_sims)
+    att, dfn = draws["att"][pick], draws["def"][pick]
+    intercept = draws["intercept"][pick][:, None]
+    home_adv = draws["home"][pick][:, None]
 
-    goals_home = rng.poisson(lam_home, size=(n_sims, n_total))
-    goals_away = rng.poisson(lam_away, size=(n_sims, n_total))
+    lam_home = np.exp(intercept + home_adv + att[:, home_idx] - dfn[:, away_idx])
+    lam_away = np.exp(intercept + att[:, away_idx] - dfn[:, home_idx])
+
+    goals_home = rng.poisson(lam_home)
+    goals_away = rng.poisson(lam_away)
     goals_home = np.where(actual_home != -1, actual_home, goals_home)
     goals_away = np.where(actual_away != -1, actual_away, goals_away)
 
@@ -208,6 +421,7 @@ def simulate_season(schedule, params, team_to_idx, n_teams, n_sims=N_SIMS):
     ranks = np.argsort(np.argsort(-score, axis=1), axis=1)  # 0 = champion
 
     return {
+        "expected_points": total_points.mean(axis=0),
         "champion": (ranks == 0).mean(axis=0),
         "libertadores": ((ranks >= 1) & (ranks <= 5)).mean(axis=0),
         "sulamericana": ((ranks >= 6) & (ranks <= 11)).mean(axis=0),
@@ -219,22 +433,24 @@ def simulate_season(schedule, params, team_to_idx, n_teams, n_sims=N_SIMS):
 def build_results_table(teams, probs):
     return pd.DataFrame({
         "Team": teams,
-        "Champion (%)": probs["champion"] * 100,
-        "Libertadores 2nd-6th (%)": probs["libertadores"] * 100,
-        "Sul-Americana 7th-12th (%)": probs["sulamericana"] * 100,
-        "None 13th-16th (%)": probs["none"] * 100,
-        "Relegation (%)": probs["relegation"] * 100,
-    }).round(2).sort_values("Champion (%)", ascending=False)
+        "Expected points": probs["expected_points"].round(1),
+        "Champion (%)": (probs["champion"] * 100).round(2),
+        "Libertadores 2nd-6th (%)": (probs["libertadores"] * 100).round(2),
+        "Sul-Americana 7th-12th (%)": (probs["sulamericana"] * 100).round(2),
+        "None 13th-16th (%)": (probs["none"] * 100).round(2),
+        "Relegation (%)": (probs["relegation"] * 100).round(2),
+    }).sort_values("Expected points", ascending=False)
 
 
 # --------------------------------------------------------------------------
 # Interactive chart / page
 # --------------------------------------------------------------------------
 def build_figure(results_df, standings, n_played, n_total, updated_at):
-    # Current standings order, first place on top
-    plot_df = results_df.set_index("Team").loc[standings["team"].tolist()[::-1]]
+    # Before the season: order by expected points. During it: current standings.
+    order = standings["team"].tolist() if n_played > 0 else results_df["Team"].tolist()
+    plot_df = results_df.set_index("Team").loc[order[::-1]]
     plot_df = plot_df.join(standings.set_index("team")[["Pts", "P"]])
-    positions = {team: i + 1 for i, team in enumerate(standings["team"])}
+    positions = {team: i + 1 for i, team in enumerate(order)}
     y_labels = [f"{positions[t]}º {t}" for t in plot_df.index]
 
     fig = go.Figure()
@@ -250,20 +466,25 @@ def build_figure(results_df, standings, n_played, n_total, updated_at):
             textposition="inside",
             insidetextanchor="middle",
             textfont={"color": text_color, "size": 11},
-            customdata=np.stack([plot_df.index, plot_df["Pts"], plot_df["P"]], axis=1),
+            customdata=np.stack([plot_df.index, plot_df["Pts"], plot_df["P"],
+                                 plot_df["Expected points"]], axis=1),
             hovertemplate=(
-                "<b>%{customdata[0]}</b> (%{customdata[1]} pts em %{customdata[2]} jogos)"
+                "<b>%{customdata[0]}</b> (%{customdata[1]} pts em %{customdata[2]} jogos, "
+                "projeção %{customdata[3]} pts)"
                 f"<br>{label}: <b>%{{x:.2f}}%</b><extra></extra>"
             ),
         ))
 
+    subtitle = (
+        f"Pré-temporada: força inicial dos times a partir das temporadas {HISTORY[0]}–{HISTORY[-1]}"
+        if n_played == 0 else f"Com base nos {n_played} de {n_total} jogos realizados"
+    )
     fig.update_layout(
         barmode="stack",
         title={
             "text": (
                 f"<b>Brasileirão {SEASON} – Probabilidade de classificação final por time</b><br>"
-                f"<sup>Com base nos {n_played} de {n_total} jogos realizados "
-                f"(atualizado em {updated_at})</sup>"
+                f"<sup>{subtitle} (atualizado em {updated_at})</sup>"
             ),
             "x": 0.5,
         },
@@ -299,8 +520,9 @@ def write_page(fig, path):
 <body>
 {chart_html}
 <footer>
-  Modelo bayesiano de Poisson (ataque/defesa por time + mando de campo),
-  {N_SIMS:,} simulações de Monte Carlo do restante da temporada.
+  Modelo bayesiano de Poisson (ataque/defesa por time + mando de campo) com prior encadeado:
+  a força de cada time começa a temporada a partir das temporadas {HISTORY[0]}–{HISTORY[-1]}
+  (shrink {SHRINK}). {N_SIMS:,} simulações de Monte Carlo do restante da temporada.
   <a href="probabilities.csv" download>Baixar tabela (CSV)</a>
 </footer>
 </body>
@@ -313,24 +535,23 @@ def write_page(fig, path):
 # --------------------------------------------------------------------------
 # Main
 # --------------------------------------------------------------------------
-def run(schedule):
+def run(schedule, prior):
     now = datetime.now(LOCAL_TZ)
 
     played = schedule.dropna(subset=["home_score", "away_score"]).copy()
     played["home_score"] = played["home_score"].astype(int)
     played["away_score"] = played["away_score"].astype(int)
-    assert len(played) > 0, "No played matches found yet, cannot fit the model."
     print(f"Played matches: {len(played)} / {len(schedule)}")
 
-    teams = sorted(pd.unique(schedule[["home_team", "away_team"]].values.ravel()))
+    teams = prior["teams"]
     team_to_idx = {team: i for i, team in enumerate(teams)}
     n_teams = len(teams)
 
     standings = build_standings(played, teams)
     print(standings.to_string(index=False))
 
-    params = fit_model(played, team_to_idx, n_teams)
-    probs = simulate_season(schedule, params, team_to_idx, n_teams)
+    draws = fit_model(played, prior)
+    probs = simulate_season(schedule, draws, team_to_idx, n_teams)
     results_df = build_results_table(teams, probs)
     print(results_df.to_string(index=False))
 
@@ -349,5 +570,6 @@ def run(schedule):
 
 
 if __name__ == "__main__":
+    prior = get_prior()
     print(f"Fetching Brasileirão {SEASON} schedule ({N_ROUNDS} rounds)...")
-    run(fetch_full_schedule())
+    run(fetch_full_schedule(), prior)
