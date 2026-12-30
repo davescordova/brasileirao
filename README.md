@@ -50,7 +50,7 @@ The biggest gain is early in the season (rounds 1–10: 1.037 vs 1.121). For ref
 
 ## 🤖 Automation
 
-A [GitHub Actions workflow](.github/workflows/update.yml) runs every day at **02:39 (Brasília)**:
+A [GitHub Actions workflow](.github/workflows/update.yml) runs every day at **02:00 (Brasília)**:
 
 - runs `brasileirao.py`
 - commits a dated snapshot to [`data/history/`](data/history) (and `data/prior_2027.json` on the first run)
